@@ -2,6 +2,8 @@ const live = (() => {
   const enabled = !!window.__TAURI__?.core && typeof desktop !== 'undefined';
   const CAPACITY_DEFAULT = 8;
   let data, timer, busy = false, signedIn = false;
+  let refreshMs = 60_000;
+  let lastRefreshAt = null;
 
   const setCoverage = (text, show = false) => {
     $('coverage').textContent = text;
@@ -16,6 +18,8 @@ const live = (() => {
     $('connect').disabled = busy;
     $('signout').hidden = !signedIn;
     $('signout').disabled = busy;
+    const navTv = $('nav-tv');
+    if (navTv) navTv.disabled = !data;
     for (const node of document.querySelectorAll('#kpis,#alerts,.workspace,#sectors')) node.hidden = !data;
   }
 
@@ -35,6 +39,7 @@ const live = (() => {
   function clearSession() {
     signedIn = false;
     data = null;
+    lastRefreshAt = null;
     desktop.reset();
     state.sector = 'Todos';
     state.topic = null;
@@ -42,6 +47,19 @@ const live = (() => {
     $('as-of').textContent = '';
     $('as-of').removeAttribute('datetime');
     $('welcome-message').textContent = 'Entre com a conta Onvio que tem acesso ao Gestta Messenger do escritório.';
+    if (typeof tv !== 'undefined' && tv.isActive()) tv.close();
+  }
+
+  function scheduleNext() {
+    clearTimeout(timer);
+    if (signedIn) timer = setTimeout(() => refresh('read'), refreshMs);
+  }
+
+  function setRefreshInterval(ms) {
+    const next = Number(ms);
+    if (!Number.isFinite(next) || next < 15_000) return;
+    refreshMs = next;
+    if (!busy && signedIn) scheduleNext();
   }
 
   async function refresh(action = 'read') {
@@ -75,6 +93,7 @@ const live = (() => {
           if (!data) { data = firstList; controls(); render(); }
         }
       );
+      lastRefreshAt = Date.now();
       $('as-of').dateTime = data.asOf;
       const clockText = new Date(data.asOf).toLocaleTimeString('pt-BR', {
         timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit'
@@ -85,7 +104,8 @@ const live = (() => {
       } else {
         setCoverage('', false);
       }
-      timer = setTimeout(refresh, 60_000);
+      scheduleNext();
+      if (typeof tv !== 'undefined') tv.onDataUpdated();
     } catch (error) {
       if (error.status === 401 || error.status === 403) clearSession();
       const message =
@@ -95,7 +115,7 @@ const live = (() => {
         error.message || 'Falha de leitura.';
       setCoverage(message + (data ? ' Exibindo a última leitura confirmada.' : ''), true);
       $('welcome-message').textContent = message;
-      if (signedIn && error.status !== 429) timer = setTimeout(refresh, 60_000);
+      if (signedIn && error.status !== 429) scheduleNext();
     } finally {
       busy = false;
       controls();
@@ -103,13 +123,113 @@ const live = (() => {
     }
   }
 
-  function render() {
-    const all = data?.rows ?? [];
-    const staffAll = data?.staff ?? [];
+  function listSectors(all, staffAll) {
     const sectorSet = new Set();
     for (const r of all) if (r.sector) sectorSet.add(r.sector);
     for (const p of staffAll) if (p.sector) sectorSet.add(p.sector);
-    const sectors = ['Todos', ...[...sectorSet].sort((a, b) => a.localeCompare(b, 'pt-BR'))];
+    return ['Todos', ...[...sectorSet].sort((a, b) => a.localeCompare(b, 'pt-BR'))];
+  }
+
+  function rowStatus(r) {
+    const status =
+      r.state === 'unknown' ? 'Em apuração' :
+      r.state === 'answered' ? 'Aguard. cliente' :
+      r.wait === null ? 'Aguardando' :
+      r.wait > 15 ? 'Crítico' :
+      r.wait >= 10 ? 'Atenção' : 'No prazo';
+    const statusColor = status === 'Crítico' ? 'red' : status === 'Atenção' ? 'amber' : status === 'No prazo' || status === 'Aguard. cliente' ? 'green' : 'neutral';
+    return {status, statusColor};
+  }
+
+  function computeTopics(rows, now) {
+    if (!Number.isFinite(now)) {
+      return {periodLabel: 'Últimas 4h · clique para filtrar a fila.', showTrend: true, items: [], totalMessages: 0};
+    }
+    const fourHours = 4 * 3_600_000;
+    const dayMs = 24 * 3_600_000;
+    const aggregate = (from, prevFrom) => {
+      const map = new Map();
+      for (const row of rows) {
+        for (const hit of row.topicHits ?? []) {
+          if (hit.time > now) continue;
+          if (hit.time > from) {
+            if (!map.has(hit.topic)) map.set(hit.topic, {topic: hit.topic, messages: 0, conversations: new Set(), previous: 0});
+            const entry = map.get(hit.topic);
+            entry.messages++;
+            entry.conversations.add(row);
+          } else if (prevFrom !== null && hit.time > prevFrom) {
+            if (!map.has(hit.topic)) map.set(hit.topic, {topic: hit.topic, messages: 0, conversations: new Set(), previous: 0});
+            map.get(hit.topic).previous++;
+          }
+        }
+      }
+      return [...map.values()].filter(t => t.messages > 0)
+        .sort((a, b) => b.messages - a.messages || b.conversations.size - a.conversations.size || a.topic.localeCompare(b.topic, 'pt-BR'));
+    };
+
+    const recent = aggregate(now - fourHours, now - 2 * fourHours);
+    const useRecent = recent.length > 0;
+    const items = useRecent ? recent : aggregate(now - dayMs, null);
+    return {
+      periodLabel: useRecent ? 'Últimas 4h · clique para filtrar a fila.' : 'Últimas 24h · clique para filtrar a fila.',
+      showTrend: useRecent,
+      items,
+      totalMessages: items.reduce((n, t) => n + t.messages, 0)
+    };
+  }
+
+  function buildTeamAndIdle(rows, all, staffAll, sectorFilter) {
+    const sectorById = new Map(staffAll.map(p => [p.id, p.sector]));
+    const people = new Map();
+    function person(id, name, sector) {
+      if (!people.has(id)) {
+        people.set(id, {id, name, sector: sector ?? sectorById.get(id) ?? null, count: 0, stalled: 0, replies: []});
+      } else if (!people.get(id).sector && (sector || sectorById.get(id))) {
+        people.get(id).sector = sector ?? sectorById.get(id);
+      }
+      return people.get(id);
+    }
+
+    for (const row of rows) {
+      if (row.ownerId) {
+        const owner = person(row.ownerId, row.owner ?? 'Atendente sem nome', row.sector);
+        owner.count++;
+        if (row.wait > metrics.limit) owner.stalled++;
+      }
+      for (const r of row.replies) {
+        const agent = person(r.agentId, r.agent, sectorById.get(r.agentId) ?? row.sector);
+        agent.replies.push(r.duration);
+      }
+    }
+
+    const allList = [...people.values()].sort((a, b) => b.count - a.count || b.stalled - a.stalled || a.name.localeCompare(b.name, 'pt-BR'));
+    const activeList = allList.filter(p => p.count > 0);
+    const shown = activeList.length ? activeList : allList;
+
+    const openByOwner = new Map();
+    for (const r of all) {
+      if (r.ownerId) openByOwner.set(r.ownerId, (openByOwner.get(r.ownerId) ?? 0) + 1);
+    }
+    const idle = staffAll
+      .filter(p => sectorFilter === 'Todos' || p.sector === sectorFilter)
+      .map(p => ({...p, chats: openByOwner.get(p.id) ?? 0}))
+      .filter(p => p.chats <= 2)
+      .sort((a, b) => a.chats - b.chats || a.name.localeCompare(b.name, 'pt-BR'))
+      .map(p => ({
+        name: p.name,
+        sector: p.sector,
+        chats: p.chats,
+        status: p.chats === 0 ? 'Livre' : 'Baixa carga',
+        pct: Math.min(100, Math.round(p.chats * 100 / CAPACITY_DEFAULT))
+      }));
+
+    return {allList, shown, idle};
+  }
+
+  function render() {
+    const all = data?.rows ?? [];
+    const staffAll = data?.staff ?? [];
+    const sectors = listSectors(all, staffAll);
     if (!sectors.includes(state.sector)) state.sector = 'Todos';
     $('sectors').innerHTML = sectors.map(s =>
       '<button type="button" data-sector="'+esc(s)+'" aria-pressed="'+(s===state.sector)+'">'+esc(s==='Todos'?'Todos os setores':s)+'</button>'
@@ -151,7 +271,8 @@ const live = (() => {
 
     renderQueue(rows, pending);
     renderTeam(rows, all, staffAll);
-    renderTopics(rows, now);
+    const topicsData = computeTopics(rows, now);
+    renderTopicsPanel(topicsData.items, topicsData.periodLabel, topicsData.showTrend);
     for (const key of ['view']) {
       document.querySelectorAll('[data-'+key+']').forEach(b => b.setAttribute('aria-pressed', String(b.dataset[key] === state[key])));
     }
@@ -167,13 +288,7 @@ const live = (() => {
     $('queue-count').textContent = data ? list.length + (list.length === 1 ? ' conversa' : ' conversas') : 'Aguardando leitura';
 
     const cells = list.slice(state.page * perPage, (state.page + 1) * perPage).map(r => {
-      const status =
-        r.state === 'unknown' ? 'Em apuração' :
-        r.state === 'answered' ? 'Aguard. cliente' :
-        r.wait === null ? 'Aguardando' :
-        r.wait > 15 ? 'Crítico' :
-        r.wait >= 10 ? 'Atenção' : 'No prazo';
-      const color = status === 'Crítico' ? 'red' : status === 'Atenção' ? 'amber' : status === 'No prazo' || status === 'Aguard. cliente' ? 'green' : 'neutral';
+      const {status, statusColor} = rowStatus(r);
       const tags = [
         r.topic && pill(r.topic, 'neutral'),
         r.transfers > 0 && pill(r.transfers + ' transf.', 'neutral'),
@@ -186,7 +301,7 @@ const live = (() => {
         esc(r.sector ?? 'Sem setor'),
         ownerCell,
         '<b class="mono">' + mins(r.wait) + '</b>',
-        pill(status, color)
+        pill(status, statusColor)
       ];
     });
     $('queue-table').innerHTML = table(['Cliente / Assunto', 'Setor', 'Responsável', 'Espera útil', 'Situação SLA'], cells,
@@ -195,32 +310,7 @@ const live = (() => {
   }
 
   function renderTeam(rows, all, staffAll) {
-    const sectorById = new Map(staffAll.map(p => [p.id, p.sector]));
-    const people = new Map();
-    function person(id, name, sector) {
-      if (!people.has(id)) {
-        people.set(id, {id, name, sector: sector ?? sectorById.get(id) ?? null, count: 0, stalled: 0, replies: []});
-      } else if (!people.get(id).sector && (sector || sectorById.get(id))) {
-        people.get(id).sector = sector ?? sectorById.get(id);
-      }
-      return people.get(id);
-    }
-
-    for (const row of rows) {
-      if (row.ownerId) {
-        const owner = person(row.ownerId, row.owner ?? 'Atendente sem nome', row.sector);
-        owner.count++;
-        if (row.wait > metrics.limit) owner.stalled++;
-      }
-      for (const r of row.replies) {
-        const agent = person(r.agentId, r.agent, sectorById.get(r.agentId) ?? row.sector);
-        agent.replies.push(r.duration);
-      }
-    }
-
-    const allList = [...people.values()].sort((a, b) => b.count - a.count || b.stalled - a.stalled || a.name.localeCompare(b.name, 'pt-BR'));
-    const activeList = allList.filter(p => p.count > 0);
-    const shown = activeList.length ? activeList : allList;
+    const {allList, shown, idle} = buildTeamAndIdle(rows, all, staffAll, state.sector);
     const totalOpen = allList.reduce((n, p) => n + p.count, 0);
     $('team-meta').textContent = shown.length + ' consultores · ' + totalOpen + ' chats abertos';
 
@@ -236,61 +326,116 @@ const live = (() => {
       ];
     });
     $('team-table').innerHTML = table(['Consultor', 'Setor', 'Em aberto', 'Parados', 'TME hoje', 'Capacidade'], cells, 'Sem registros visíveis neste setor.');
-
-    const openByOwner = new Map();
-    for (const r of all) {
-      if (r.ownerId) openByOwner.set(r.ownerId, (openByOwner.get(r.ownerId) ?? 0) + 1);
-    }
-    const idle = staffAll
-      .filter(p => state.sector === 'Todos' || p.sector === state.sector)
-      .map(p => ({...p, chats: openByOwner.get(p.id) ?? 0}))
-      .filter(p => p.chats <= 2)
-      .sort((a, b) => a.chats - b.chats || a.name.localeCompare(b.name, 'pt-BR'))
-      .map(p => ({
-        name: p.name,
-        sector: p.sector,
-        chats: p.chats,
-        status: p.chats === 0 ? 'Livre' : 'Baixa carga',
-        pct: Math.min(100, Math.round(p.chats * 100 / CAPACITY_DEFAULT))
-      }));
     renderIdlePanel(idle, 'Nenhum consultor livre ou com baixa carga neste setor.');
   }
 
-  function renderTopics(rows, now) {
-    if (!Number.isFinite(now)) {
-      renderTopicsPanel([], 'Últimas 4h · clique para filtrar a fila.', true);
-      return;
-    }
-    const fourHours = 4 * 3_600_000;
-    const dayMs = 24 * 3_600_000;
-    const aggregate = (from, prevFrom) => {
-      const map = new Map();
-      for (const row of rows) {
-        for (const hit of row.topicHits ?? []) {
-          if (hit.time > now) continue;
-          if (hit.time > from) {
-            if (!map.has(hit.topic)) map.set(hit.topic, {topic: hit.topic, messages: 0, conversations: new Set(), previous: 0});
-            const entry = map.get(hit.topic);
-            entry.messages++;
-            entry.conversations.add(row);
-          } else if (prevFrom !== null && hit.time > prevFrom) {
-            if (!map.has(hit.topic)) map.set(hit.topic, {topic: hit.topic, messages: 0, conversations: new Set(), previous: 0});
-            map.get(hit.topic).previous++;
-          }
-        }
+  function getTvModel(sector = 'Todos') {
+    const all = data?.rows ?? [];
+    const staffAll = data?.staff ?? [];
+    const sectors = listSectors(all, staffAll);
+    const targetSector = sectors.includes(sector) ? sector : 'Todos';
+    const rows = all.filter(r => targetSector === 'Todos' || r.sector === targetSector);
+    const pending = rows.filter(r => r.state === 'pending').sort((a, b) => (b.wait ?? -1) - (a.wait ?? -1));
+    const waits = pending.map(r => r.wait).filter(Number.isFinite);
+    const first = rows.map(r => r.first).filter(Number.isFinite);
+    const replies = rows.flatMap(r => r.replies);
+    const slaMet = replies.filter(r => r.duration <= metrics.limit).length;
+    const slaTotal = replies.length;
+    const now = Date.parse(data?.asOf);
+    const activeCount = rows.filter(r => Number.isFinite(r.latest) && r.latest <= now && r.latest >= now - 3_600_000).length;
+    const activeConsultants = new Set(rows.map(r => r.ownerId).filter(Boolean)).size;
+
+    const sectorMap = new Map();
+    const sourceRows = targetSector === 'Todos' ? all : rows;
+    for (const r of sourceRows) {
+      const key = r.sector ?? 'Sem setor';
+      if (!sectorMap.has(key)) sectorMap.set(key, {sector: key, open: 0, pending: 0, late: 0});
+      const entry = sectorMap.get(key);
+      entry.open++;
+      if (r.state === 'pending') {
+        entry.pending++;
+        if (Number.isFinite(r.wait) && r.wait > metrics.limit) entry.late++;
       }
-      return [...map.values()].filter(t => t.messages > 0)
-        .sort((a, b) => b.messages - a.messages || b.conversations.size - a.conversations.size || a.topic.localeCompare(b.topic, 'pt-BR'));
+    }
+    const sectorSummary = [...sectorMap.values()].sort((a, b) => b.pending - a.pending || b.open - a.open || a.sector.localeCompare(b.sector, 'pt-BR'));
+
+    const {shown, idle} = buildTeamAndIdle(rows, all, staffAll, targetSector);
+    const team = shown.map(p => ({
+      name: p.name,
+      sector: p.sector ?? 'Sem setor',
+      open: p.count,
+      stalled: p.stalled,
+      tme: metrics.mean(p.replies),
+      capacity: CAPACITY_DEFAULT,
+      pct: Math.min(100, Math.round(p.count * 100 / CAPACITY_DEFAULT))
+    }));
+
+    const topicsRaw = computeTopics(rows, now);
+    const topics = {
+      periodLabel: topicsRaw.periodLabel.replace(' · clique para filtrar a fila.', ''),
+      showTrend: topicsRaw.showTrend,
+      totalMessages: topicsRaw.totalMessages,
+      items: topicsRaw.items.map(t => ({
+        topic: t.topic,
+        messages: t.messages,
+        conversations: t.conversations.size,
+        previous: t.previous
+      }))
     };
 
-    const recent = aggregate(now - fourHours, now - 2 * fourHours);
-    if (recent.length) {
-      renderTopicsPanel(recent, 'Últimas 4h · clique para filtrar a fila.', true);
-    } else {
-      const dayList = aggregate(now - dayMs, null);
-      renderTopicsPanel(dayList, 'Últimas 24h · clique para filtrar a fila.', false);
-    }
+    const outsideHours = rows.filter(r => r.outsideHours).length;
+    const unknownStart = pending.length - waits.length;
+
+    return {
+      sectors,
+      kpis: {
+        pendingCount: pending.length,
+        lateCount: waits.filter(w => w > metrics.limit).length,
+        maxWait: waits.length ? Math.max(...waits) : null,
+        activeCount,
+        openCount: rows.length,
+        activeConsultants,
+        firstMean: metrics.mean(first),
+        firstMedian: metrics.median(first),
+        firstCount: first.length,
+        slaPct: slaTotal ? Math.round(100 * slaMet / slaTotal) : null,
+        slaMet,
+        slaTotal
+      },
+      signals: {
+        noOwner: rows.filter(r => !r.ownerId).length,
+        awaitingClient: rows.filter(r => r.state === 'answered').length,
+        thirdTitle: outsideHours + ' fora do horário · ' + unknownStart + ' em apuração',
+        thirdSub: 'Contatos fora do expediente e pendências sem início'
+      },
+      queue: pending.map(r => {
+        const {status, statusColor} = rowStatus(r);
+        return {
+          client: r.client,
+          topic: r.topic,
+          sector: r.sector ?? 'Sem setor',
+          owner: r.owner ?? 'Sem atendente',
+          wait: r.wait,
+          status,
+          statusColor,
+          transfers: r.transfers,
+          outsideHours: r.outsideHours
+        };
+      }),
+      sectorSummary,
+      team,
+      idle,
+      topics
+    };
   }
 
-  return {enabled, init, render};
+  return {
+    enabled,
+    init,
+    render,
+    getTvModel,
+    refreshNow: () => refresh('read'),
+    setRefreshInterval,
+    getRefreshState: () => ({lastRefreshAt, refreshMs, busy})
+  };
 })();

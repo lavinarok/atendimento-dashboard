@@ -171,6 +171,121 @@ function team(d) {
   renderIdlePanel(idle, 'Todos os consultores estão com carga regular.');
 }
 
+function getDemoTvModel(sector = 'Todos') {
+  const sectors = ['Todos', ...[...new Set(demo.staff.map(p => p.sector))].sort((a, b) => a.localeCompare(b, 'pt-BR'))];
+  const targetSector = sectors.includes(sector) ? sector : 'Todos';
+  const d = metrics.forSector(targetSector);
+  const met = d.responses.filter(r => r.minutes <= metrics.limit).length;
+
+  const pendingSorted = [...d.pending].sort((a, b) => b.wait - a.wait);
+  const queueItems = pendingSorted.map(s => {
+    const c = demo.clients[s.client], owner = demo.staff[s.owner];
+    const status = s.wait > 15 ? 'Crítico' : s.wait >= 10 ? 'Atenção' : 'No prazo';
+    const statusColor = status === 'Crítico' ? 'red' : status === 'Atenção' ? 'amber' : 'green';
+    return {
+      client: c.name,
+      topic: c.topic,
+      sector: c.sector,
+      owner: owner?.name ?? 'Sem atendente',
+      wait: s.wait,
+      status,
+      statusColor,
+      transfers: s.transfers,
+      outsideHours: false
+    };
+  });
+
+  const sectorSource = targetSector === 'Todos' ? metrics.forSector('Todos').open : d.open;
+  const sectorMap = new Map();
+  for (const s of sectorSource) {
+    const key = demo.clients[s.client].sector;
+    if (!sectorMap.has(key)) sectorMap.set(key, {sector: key, open: 0, pending: 0, late: 0});
+    const entry = sectorMap.get(key);
+    entry.open++;
+    if (s.wait !== null) {
+      entry.pending++;
+      if (s.wait > metrics.limit) entry.late++;
+    }
+  }
+  const sectorSummary = [...sectorMap.values()].sort((a, b) => b.pending - a.pending || b.open - a.open || a.sector.localeCompare(b.sector, 'pt-BR'));
+
+  const withLoad = d.people.map(p => {
+    const chats = d.open.filter(s => s.owner === p.id);
+    const replies = d.responses.filter(r => r.agent === p.id);
+    return {p, chats, replies, stalled: chats.filter(s => s.wait > metrics.limit).length};
+  });
+  const activeTeam = withLoad.filter(x => x.chats.length > 0).sort((a, b) => b.chats.length - a.chats.length || b.stalled - a.stalled);
+  const shownTeam = activeTeam.length ? activeTeam : withLoad;
+  const teamItems = shownTeam.map(({p, chats, replies, stalled}) => ({
+    name: p.name,
+    sector: p.sector,
+    open: chats.length,
+    stalled,
+    tme: metrics.mean(replies.map(r => r.minutes)),
+    capacity: p.capacity,
+    pct: Math.min(100, Math.round(chats.length * 100 / p.capacity))
+  }));
+
+  const idleItems = withLoad.filter(x => x.chats.length <= 2)
+    .sort((a, b) => a.chats.length - b.chats.length || a.p.name.localeCompare(b.p.name, 'pt-BR'))
+    .map(({p, chats}) => ({
+      name: p.name,
+      sector: p.sector,
+      chats: chats.length,
+      status: chats.length === 0 ? 'Livre' : 'Baixa carga',
+      pct: Math.min(100, Math.round(chats.length * 100 / p.capacity))
+    }));
+
+  return {
+    sectors,
+    kpis: {
+      pendingCount: d.pending.length,
+      lateCount: d.pending.filter(s => s.wait > metrics.limit).length,
+      maxWait: d.pending.length ? Math.max(...d.pending.map(s => s.wait)) : null,
+      activeCount: d.open.filter(s => s.lastMessage >= demo.now - 60).length,
+      openCount: d.open.length,
+      activeConsultants: withLoad.filter(x => x.chats.length > 0).length,
+      firstMean: metrics.mean(d.firstToday),
+      firstMedian: metrics.median(d.firstToday),
+      firstCount: d.firstToday.length,
+      slaPct: d.responses.length ? Math.round(100 * met / d.responses.length) : null,
+      slaMet: met,
+      slaTotal: d.responses.length
+    },
+    signals: {
+      noOwner: d.open.filter(s => s.owner === null).length,
+      awaitingClient: d.open.filter(s => s.awaitingClient).length,
+      thirdTitle: [...d.contacts.values()].filter(n => n > 1).length + ' recontatos · ' + d.outside + ' fora do horário',
+      thirdSub: 'Clientes que voltaram e contatos fora do expediente'
+    },
+    queue: queueItems,
+    sectorSummary,
+    team: teamItems,
+    idle: idleItems,
+    topics: {
+      periodLabel: 'Últimas 4h',
+      showTrend: true,
+      totalMessages: d.rows.reduce((n, t) => n + t.messages, 0),
+      items: d.rows.map(t => ({
+        topic: t.topic,
+        messages: t.messages,
+        conversations: t.conversations.size,
+        previous: t.previous
+      }))
+    }
+  };
+}
+
+function getTvModel(sector = 'Todos') {
+  return live.enabled ? live.getTvModel(sector) : getDemoTvModel(sector);
+}
+
+function closeMobileSidebar() {
+  document.body.classList.remove('sidebar-open');
+  const backdrop = $('sidebar-backdrop');
+  if (backdrop) backdrop.hidden = true;
+}
+
 function render() {
   if (live.enabled) { live.render(); return; }
   const d = metrics.forSector(state.sector);
@@ -183,7 +298,29 @@ function render() {
 }
 
 if (live.enabled) live.init();
-else $('sectors').innerHTML = ['Todos',...new Set(demo.staff.map(p=>p.sector))].map(s=>'<button type="button" data-sector="'+esc(s)+'">'+(s==='Todos'?'Todos os setores':esc(s))+'</button>').join('');
+else $('sectors').innerHTML = ['Todos',...[...new Set(demo.staff.map(p=>p.sector))].sort((a,b)=>a.localeCompare(b,'pt-BR'))].map(s=>'<button type="button" data-sector="'+esc(s)+'">'+(s==='Todos'?'Todos os setores':esc(s))+'</button>').join('');
+
+$('nav-dashboard')?.addEventListener('click', () => {
+  closeMobileSidebar();
+  if (typeof tv !== 'undefined' && tv.isActive()) tv.close();
+});
+
+$('nav-tv')?.addEventListener('click', () => {
+  closeMobileSidebar();
+  if (typeof tv !== 'undefined') tv.open(state.sector);
+});
+
+$('sidebar-toggle')?.addEventListener('click', () => {
+  if (window.matchMedia('(max-width: 980px)').matches) {
+    const open = document.body.classList.toggle('sidebar-open');
+    const backdrop = $('sidebar-backdrop');
+    if (backdrop) backdrop.hidden = !open;
+  } else {
+    document.body.classList.toggle('sidebar-collapsed');
+  }
+});
+
+$('sidebar-backdrop')?.addEventListener('click', closeMobileSidebar);
 
 document.addEventListener('click', event => {
   const b = event.target.closest('button');

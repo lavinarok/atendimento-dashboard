@@ -9,7 +9,7 @@ const html = (await readFile(path.join(root,'index.html'),'utf8'))
   .replace('src="assets/demo.js"','src="assets/bridge.js"')
   .replace("connect-src 'none'","connect-src 'self' ipc: http://ipc.localhost");
 await writeFile(path.join(ui,'index.html'),html);
-for (const file of ['dashboard.css','dashboard.js','metrics.js','theme.js','live.js','fonts','bridge.js']) {
+for (const file of ['dashboard.css','dashboard.js','metrics.js','theme.js','live.js','tv.js','fonts','bridge.js']) {
   await cp(path.join(root,'assets',file),path.join(ui,'assets',file),{recursive:true});
 }
 await cp(path.join(root,'integration','messenger.mjs'),path.join(ui,'assets','messenger.mjs'));
