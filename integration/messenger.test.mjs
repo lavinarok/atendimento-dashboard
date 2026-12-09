@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createReader,workingMinutes} from './messenger.mjs';
+
+const ts = time => '2026-12-09T'+time+':00-03:00';
+const now = Date.parse(ts('11:00'));
+const agent = {_id:'agent',name:'Consultora'};
+const segment = {_id:'a',type:'ATTEND',company_user:agent};
+const message = (id,time,type,attendance=segment,more={}) => ({
+  _id:id, created_at:ts(time), type, attendance, internal_message:false,
+  status:'DELIVERED', company_user:type==='OUTBOUND'?agent:null,...more
+});
+const start = message('1','09:00','INBOUND',segment,{attendance_info:{first_message:true}});
+const response = message('2','09:10','OUTBOUND');
+const repeat = message('3','09:20','INBOUND');
+
+function api(pages,{attendance=segment,last=pages[0][0],onHistory,departments=[],users=[]}={}) {
+  return async path => {
+    if (path==='/messenger-admin/auth/me') return {_id:'manager'};
+    if (path.startsWith('/messenger-admin/company/department')) return {docs:departments};
+    if (path.startsWith('/messenger-admin/company/user')) return {docs:users};
+    if (path.endsWith('/attendance/all')) return [{type:'WHATSAPP',company_contact:{_id:'client',name:'Cliente',attendance},last_message:last}];
+    const page = Number(new URL(path,'https://example.com').searchParams.get('page'));
+    onHistory?.(page);
+    return {docs:pages[page-1],hasNextPage:page<pages.length,nextPage:page+1};
+  };
+}
+
+test('reconstrói pedidos entre páginas, ignora internos e reaproveita o histórico inalterado',async()=>{
+  const log=[];
+  const internal = message('4','10:00','OUTBOUND',segment,{internal_message:true});
+  const get=api([[internal,repeat],[repeat,response,start]],{onHistory:p=>log.push(p)});
+  const read=createReader();
+  const [row]=(await read(get,now)).rows;
+  assert.equal(row.wait,100);
+  assert.equal(row.first,10);
+  assert.deepEqual(row.replies,[{duration:10,agent:'Consultora',agentId:'agent'}]);
+  assert.equal((await read(get,now+60_000)).rows[0].wait,101);
+  assert.deepEqual(log,[1,2]);
+});
+
+test('mantém a espera em um repasse comprovado e não une repasses ambíguos',async()=>{
+  const transfer={_id:'b',type:'TRANSFER',started_at:ts('10:00')};
+  const after=message('4','10:08','INBOUND',transfer,{attendance_info:{first_message:true}});
+  const before={...repeat,attendance_info:{last_message:true,finished_at:ts('10:00')}};
+  const [joined]=(await createReader()(api([[after],[before,response,start]],{attendance:transfer}),now)).rows;
+  assert.equal(joined.wait,100);
+  assert.equal(joined.transfers,1);
+  const [unknown]=(await createReader()(api([[after],[repeat,response,start]],{attendance:transfer}),now)).rows;
+  assert.equal(unknown.state,'pending');
+  assert.equal(unknown.wait,null);
+  assert.equal(unknown.first,null);
+});
+
+test('ignora entrega automática de tarefa, não transforma erro de autenticação em zero',async()=>{
+  const delivery=message('4','10:30','OUTBOUND',{...segment,type:'GESTTA_TASK_CLOSED'});
+  const [row]=(await createReader()(api([[delivery,repeat,response,start]]),now)).rows;
+  assert.equal(row.state,'pending');
+  const failed=api([[repeat]],{onHistory:()=>{throw Object.assign(new Error(),{status:401})}});
+  await assert.rejects(createReader()(failed,now),e=>e.status===401);
+});
+
+test('marca cobertura parcial e não publica uma espera sem início conhecido',async()=>{
+  const failed=api([[repeat]],{onHistory:()=>{throw new Error('offline')}});
+  const result=await createReader()(failed,now);
+  assert.equal(result.incomplete,1);
+  assert.equal(result.rows[0].state,'pending');
+  assert.equal(result.rows[0].wait,null);
+  assert.equal(workingMinutes(Date.parse('2026-12-04T17:58:00-03:00'),Date.parse('2026-12-07T08:03:00-03:00')),5);
+});
+
+test('resolve setores pelo cadastro de departamentos/usuários, fallback por nome e inclui ociosos em staff',async()=>{
+  const get = api([[response, start]], {
+    departments: [{_id:'dep-fiscal', name:'Fiscal'}, {_id:'dep-dp', name:'Dep. Pessoal'}],
+    users: [
+      {_id:'agent', name:'Consultora', company_department_list:['dep-fiscal']},
+      {_id:'idle-1', name:'Bruno - Contábil'},
+      {_id:'idle-2', name:'Mariana', department:'dep-dp'},
+      {_id:'inactive', name:'Inativo', active:false, department:'dep-fiscal'}
+    ]
+  });
+  const result = await createReader()(get, now);
+  assert.equal(result.rows[0].sector, 'Fiscal');
+  assert.deepEqual(result.staff.map(p => [p.id, p.sector]), [
+    ['idle-1', 'Contábil'],
+    ['agent', 'Fiscal'],
+    ['idle-2', 'Dep. Pessoal']
+  ]);
+});
+
+test('classifica assuntos em memória sem expor o texto bruto das mensagens',async()=>{
+  const secretText = 'Preciso da Guia DAS e da certidão negativa urgente!';
+  const prevText = 'Fechamento da folha de pagamento';
+  const msgPrev = message('0', '06:00', 'INBOUND', segment, {content: prevText, content_type: 'CHAT'});
+  const msgNow = message('1', '09:30', 'INBOUND', segment, {content: secretText, content_type: 'CHAT', attendance_info:{first_message:true}});
+  const get = api([[msgNow, msgPrev]]);
+  const result = await createReader()(get, now);
+  const [row] = result.rows;
+  assert.equal(row.topic, 'Certidão Negativa');
+  assert.deepEqual(row.topicHits.map(h => h.topic), ['Folha de Pagamento', 'Guia DAS', 'Certidão Negativa']);
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes(secretText), false);
+  assert.equal(serialized.includes(prevText), false);
+});

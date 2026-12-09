@@ -1,0 +1,7 @@
+{
+  "name":"contabilpulse-atendimento",
+  "version":"0.3.0",
+  "private":true,
+  "scripts":{"dev":"tauri dev","build":"tauri build","test":"node --test integration/messenger.test.mjs"},
+  "devDependencies":{"@tauri-apps/cli":"2.11.4"}
+}

@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Painel local de atendimento",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

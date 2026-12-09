@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f4c3a">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>ContábilPulse · Dashboard de atendimento</title>
+  <script src="assets/theme.js"></script>
+  <link rel="stylesheet" href="assets/dashboard.css">
+  <script defer src="assets/demo.js"></script>
+  <script defer src="assets/metrics.js"></script>
+  <script defer src="assets/live.js"></script>
+  <script defer src="assets/dashboard.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <div class="identity">
+        <span class="brand-icon icon" aria-hidden="true">monitoring</span>
+        <div>
+          <div class="brand-line">
+            <h1>ContábilPulse</h1>
+            <span id="source-label" class="pill neutral"><i></i> Dados de exemplo</span>
+          </div>
+          <p>Monitoramento operacional do atendimento WhatsApp</p>
+        </div>
+      </div>
+
+      <div class="mast-controls">
+        <div class="sectors" id="sectors" role="group" aria-label="Filtrar dashboard por setor"></div>
+        <div class="mast-meta">
+          <div id="connection" class="conn-actions" hidden>
+            <button class="toggle" id="connect" type="button">Atualizar agora</button>
+            <button class="toggle" id="signout" type="button" hidden>Sair</button>
+          </div>
+          <time id="as-of" class="as-of" datetime="2026-12-09T17:07:00-03:00">09/12 · 17:07</time>
+          <label class="theme-control" title="Alternar modo noturno">
+            <input id="night-mode" type="checkbox" role="switch">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>Noturno</span>
+          </label>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap main-wrap">
+    <p id="coverage" class="coverage" role="status" hidden></p>
+
+    <section id="welcome" class="panel welcome" hidden>
+      <h2>Atendimento do escritório</h2>
+      <p id="welcome-message">Entre com a conta Onvio que tem acesso ao Gestta Messenger do escritório.</p>
+      <button id="onvio-login" class="primary-action" type="button">Entrar com Onvio</button>
+    </section>
+
+    <noscript>Ative o JavaScript para exibir o dashboard.</noscript>
+
+    <section id="kpis" class="kpis" aria-label="Indicadores principais"></section>
+    <section id="alerts" class="alerts" aria-label="Alertas operacionais"></section>
+
+    <div class="workspace">
+      <div class="ops-col">
+        <section class="panel queue">
+          <div class="panel-head split-wrap">
+            <div>
+              <div class="title-line">
+                <h2>Conversas deixando de ser atendidas</h2>
+                <span id="queue-count" class="badge" role="status"></span>
+              </div>
+              <p>Ordenado por maior espera útil · seg. a sex., 8h às 18h.</p>
+            </div>
+            <div class="toolbar">
+              <div class="segments" role="group" aria-label="Situação das conversas">
+                <button type="button" data-view="pending" aria-pressed="true">Pendentes</button>
+                <button type="button" data-view="all" aria-pressed="false">Todas</button>
+              </div>
+              <button id="priority" class="toggle" type="button" aria-pressed="false">Prioridade</button>
+              <button id="clear-topic" class="toggle" type="button" hidden></button>
+            </div>
+          </div>
+          <div id="queue-table" class="table-wrap"></div>
+        </section>
+
+        <section class="panel team">
+          <div class="panel-head split">
+            <div>
+              <h2>O que a equipe está atendendo agora</h2>
+              <p id="team-description">Carga atual, conversas paradas e TME de hoje por consultor.</p>
+            </div>
+            <span id="team-meta" class="pill neutral mono"></span>
+          </div>
+          <div id="team-table" class="table-wrap"></div>
+        </section>
+      </div>
+
+      <aside class="side-col" aria-label="Assuntos e disponibilidade da equipe">
+        <section class="panel topics">
+          <div class="panel-head split">
+            <div>
+              <h2>Assuntos do momento</h2>
+              <p id="topics-period">Últimas 4h · clique para filtrar a fila.</p>
+            </div>
+            <span id="topics-total" class="pill neutral mono">0 msgs</span>
+          </div>
+          <div class="topics-body">
+            <div id="topic-cloud" class="topic-cloud" aria-label="Nuvem de palavras de assuntos"></div>
+            <div class="ranking-subhead">
+              <h3>Ranking de assuntos (Top 5)</h3>
+              <span class="mono subnote">Tendência vs. período anterior</span>
+            </div>
+            <div id="topics" class="topic-rank"></div>
+          </div>
+        </section>
+
+        <section class="panel idle">
+          <div class="panel-head split">
+            <div>
+              <h2>Sem atendimento ou baixa carga</h2>
+              <p>Consultores livres ou com até 2 conversas ativas.</p>
+            </div>
+            <span id="idle-count" class="pill neutral mono">0 disponíveis</span>
+          </div>
+          <ul id="idle-list" class="idle-list"></ul>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>
